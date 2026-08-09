@@ -79,7 +79,7 @@ Results are saved as CSV files under `sc_dir`:
 
 ## Data
 
-Simulated scenarios can be accessed from here: https://doi.org/10.6084/m9.figshare.31766107
+Simulated scenarios can be accessed from here: https://zenodo.org/records/21031593
 
 ---
 
