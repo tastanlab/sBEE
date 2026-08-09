@@ -31,7 +31,7 @@ from scipy.spatial.distance import jensenshannon, cdist
 
 from silhouette_batch import silhouette_batch
 from graph_connectivity_per_celltype import graph_connectivity_per_celltype
-
+from bras_per_cell_type import bras_per_cell_type
 
 class IntegrationEvaluator:
     """
@@ -79,10 +79,13 @@ class IntegrationEvaluator:
         os.makedirs(sc_dir, exist_ok=True)
 
         # populated after prepare() / run()
+        self.local_dist: pd.DataFrame = None
+        self.global_dist: pd.DataFrame = None
         self.scores: pd.DataFrame = None
         self.kbet_df: pd.DataFrame = None
         self.valid_cells = None
         self._prepared = False
+        self.celltype_k = {}  # tracks actual k used per cell type for local distribution
 
     # ------------------------------------------------------------------
     # Public pipeline methods
@@ -100,6 +103,9 @@ class IntegrationEvaluator:
             inplace=True,
         )
 
+        # self.label_key = "Group"
+        # self.batch_key = "Batch"
+
         if self.celltypes_to_ignore is not None:
             adata = adata[~adata.obs["Group"].isin(self.celltypes_to_ignore)].copy()
 
@@ -111,7 +117,8 @@ class IntegrationEvaluator:
         self._prepared = True
         return self
 
-    def run(self):
+
+    def run(self, is_invalid_neighbors=False, is_orig_kbet=False):
         """
         Run the full evaluation pipeline and populate ``self.scores`` and
         ``self.kbet_df``.
@@ -129,11 +136,12 @@ class IntegrationEvaluator:
         batches_df = pd.DataFrame(adata.obs["Batch"])
         n_batches = batches_df["Batch"].nunique()
         pca_coords = adata.obsm["X_pca"]
-        int_df = pd.DataFrame(pca_coords)
+        int_df = pd.DataFrame(pca_coords, index=adata.obs_names)
 
         # ---- kNN graph -----------------------------------------------
         idx, dists = self.knn(int_df, k=k)
         dknn_df = pd.DataFrame(idx, index=int_df.index)
+        self.dknn_df = dknn_df
 
         # ---- distributions -------------------------------------------
         local_count = self.build_distribution(
@@ -147,12 +155,12 @@ class IntegrationEvaluator:
         scores = pd.DataFrame(0.0, columns=[], index=global_dist.index)
         scores["Cell type"] = celltypes_df
         scores["Batch"] = batches_df
-        scores = self.distr_based_metrics(scores, local_count.copy(), global_dist.copy(), n_batches)
+        scores = self.js_dist(scores, local_count.copy(), global_dist.copy())
+        
+        intra_inter_df = self.compute_intra_inter_distances_median(adata)
+        scores["intra_median"] = intra_inter_df["intra_median"]
+        scores["inter_median"] = intra_inter_df["inter_median"]
 
-        # ---- intra/inter distances -----------------------------------
-        intra_inter_df = self.compute_intra_inter_distances(adata)
-        scores["intra_mean"] = intra_inter_df["intra_mean"]
-        scores["inter_mean"] = intra_inter_df["inter_mean"]
         scores["intra_inter_ratio"] = intra_inter_df["intra_inter_ratio"]
         scores = self.sBEE(scores)
 
@@ -161,27 +169,53 @@ class IntegrationEvaluator:
         self.valid_cells = local_cutoff.index
 
         # ---- conventional metrics ------------------------------------
-        ilisi_df, scib_kbet, sil_df, pcr, graph_conn = self.conventional_metrics(
+        ilisi_df, scib_kbet, sil_df, pcr, overall_orig_kbet, graph_conn, bras = self.conventional_metrics(
             int_df, batches_df, k, adata,
             batch_key="Batch", group_key="Group", embed="X_pca",
+            is_orig_kbet=is_orig_kbet,
         )
         scores["ASW"] = sil_df["silhouette_score"]
+        scores["BRAS"] = bras["BRAS"]
 
         ilisi_df["scaled"] = (ilisi_df["Batch"] - 1) / (n_batches - 1)
         scores["scaled iLISI"] = ilisi_df["scaled"]
 
-        # ---- original kBET -------------------------------------------
-        orig_kbet, orig_kbet_k = self.orig_kbet_score_k(
-            adata, batch_key="Batch", group_key="Group", sc_order=self.sc_dir
-        )
-        kbet_df = pd.DataFrame.from_dict(orig_kbet, orient="index", columns=["orig kBET"])
-        kbet_df["scaled orig kBET"] = 1 - kbet_df["orig kBET"]
-        kbet_df["graph_conn"] = graph_conn
-        kbet_df["PCR"] = 1 - pcr
+        celltype_ilisi = scores.groupby("Cell type", observed=False)["scaled iLISI"].mean()
+        celltype_counts = scores.groupby("Cell type", observed=False)["scaled iLISI"].count()
+        cilisi = (celltype_ilisi * celltype_counts).sum() / celltype_counts.sum()
 
+        scib_kbet.index = scib_kbet["cluster"]
+
+        # ---- original kBET -------------------------------------------
+        if is_orig_kbet:
+            orig_kbet, orig_kbet_k = self.orig_kbet_score_k(
+                adata, batch_key="Batch", group_key="Group", sc_order=self.sc_dir
+            )
+            kbet_df = pd.DataFrame.from_dict(orig_kbet, orient="index", columns=["orig kBET"])
+            kbet_df["scaled orig kBET"] = 1 - kbet_df["orig kBET"]
+            kbet_df["graph_conn"] = graph_conn
+            kbet_df["PCR"] = 1 - pcr
+            kbet_df["CiLISI"] = cilisi
+            kbet_df["scaled overall orig kBET"] = 1 - overall_orig_kbet
+            kbet_df["scaled scIB kBET"] = 1 - scib_kbet["kBET"]
+        else:
+            celltypes = sorted(adata.obs["Group"].unique())
+            kbet_df = pd.DataFrame(index=celltypes)
+            kbet_df["graph_conn"] = graph_conn
+            kbet_df["PCR"] = 1 - pcr
+            kbet_df["CiLISI"] = cilisi
+            kbet_df["scaled scIB kBET"] = 1 - scib_kbet["kBET"]
+        
+        self.local_dist = local_count
+        self.global_dist = global_dist
         self.scores = scores
         self.kbet_df = kbet_df
+
+        if is_invalid_neighbors:
+            self.filter_cells_with_invalid_neighbors()
+        
         return self
+    
 
     def save(self, path: str = None, tag: str = "count_k_90"):
         """
@@ -208,15 +242,14 @@ class IntegrationEvaluator:
     # Core metric methods
     # ------------------------------------------------------------------
 
-    def distr_based_metrics(
+    def js_dist(
         self,
         scores: pd.DataFrame,
         local_dist: pd.DataFrame,
-        global_dist: pd.DataFrame,
-        n_batches: int,
+        global_dist: pd.DataFrame
     ) -> pd.DataFrame:
         """
-        Compute Jensen-Shannon divergence between local and global
+        Compute Jensen-Shannon distance between local and global
         distributions for each cell.
 
         Parameters
@@ -227,8 +260,6 @@ class IntegrationEvaluator:
             Local batch distribution per cell.
         global_dist : pd.DataFrame
             Global batch distribution per cell.
-        n_batches : int
-            Number of unique batches.
 
         Returns
         -------
@@ -242,11 +273,12 @@ class IntegrationEvaluator:
             scores.at[cell_id, "JS Dist"] = self._js(loc, glob)
         return scores
 
-    def compute_intra_inter_distances(
+
+    def compute_intra_inter_distances_median(
         self, adata=None, batch_key: str = "Batch", label_key: str = "Group"
     ) -> pd.DataFrame:
         """
-        Compute per-cell mean intra- and inter-batch distances in PCA space.
+        Compute per-cell median intra- and inter-batch distances in PCA space.
 
         Parameters
         ----------
@@ -260,15 +292,15 @@ class IntegrationEvaluator:
         Returns
         -------
         pd.DataFrame
-            Columns: ``intra_mean``, ``inter_mean``, ``intra_inter_ratio``.
+            Columns: ``intra_median``, ``inter_median``, ``intra_inter_ratio``.
         """
         if adata is None:
             adata = self.adata
 
         X = adata.obsm["X_pca"]
         obs_df = adata.obs[[batch_key, label_key]].copy()
-        obs_df["intra_mean"] = 0.0
-        obs_df["inter_mean"] = 0.0
+        obs_df["intra_median"] = 0.0
+        obs_df["inter_median"] = 0.0
 
         for idx in range(len(adata)):
             cell_batch = obs_df.iloc[idx][batch_key]
@@ -282,31 +314,33 @@ class IntegrationEvaluator:
             intra_indices = intra_indices[intra_indices != idx]
 
             if len(intra_indices) > 0:
-                intra_mean_val = cdist([X[idx]], X[intra_indices], metric="euclidean")[0].mean()
-                obs_df.iloc[idx, obs_df.columns.get_loc("intra_mean")] = intra_mean_val
+                intra_median_val = np.median(cdist([X[idx]], X[intra_indices], metric="euclidean")[0])
+                obs_df.iloc[idx, obs_df.columns.get_loc("intra_median")] = intra_median_val
             else:
-                intra_mean_val = 0.0
+                intra_median_val = 0.0
 
             inter_indices = np.where(same_group & diff_batch)[0]
             if len(inter_indices) > 0:
-                obs_df.iloc[idx, obs_df.columns.get_loc("inter_mean")] = (
-                    cdist([X[idx]], X[inter_indices], metric="euclidean")[0].mean()
+                obs_df.iloc[idx, obs_df.columns.get_loc("inter_median")] = (
+                    np.median(cdist([X[idx]], X[inter_indices], metric="euclidean")[0])
                 )
             else:
-                obs_df.iloc[idx, obs_df.columns.get_loc("inter_mean")] = intra_mean_val
+                obs_df.iloc[idx, obs_df.columns.get_loc("inter_median")] = intra_median_val
 
         obs_df["intra_inter_ratio"] = np.where(
-            (obs_df["intra_mean"] == 0) | (obs_df["inter_mean"] == 0),
+            (obs_df["intra_median"] == 0) | (obs_df["inter_median"] == 0),
             np.nan,
-            obs_df["intra_mean"] / obs_df["inter_mean"],
+            obs_df["intra_median"] / obs_df["inter_median"],
         )
         return obs_df
+    
 
     def conventional_metrics(
-        self, int_df, batches_df, k, adata, batch_key, group_key, embed="X_pca"
+        self, int_df, batches_df, k, adata, batch_key, group_key, embed="X_pca",
+        is_orig_kbet=False,
     ):
         """
-        Compute iLISI, kBET (scib), ASW batch, PCR, and graph connectivity.
+        Compute iLISI, kBET (scib), ASW batch, PCR, overall orig kBET, graph connectivity and BRAS.
 
         Parameters
         ----------
@@ -323,7 +357,7 @@ class IntegrationEvaluator:
         Returns
         -------
         tuple
-            ``(ilisi_df, scib_kbet, sil_df, pcr, graph_conn)``
+            ``(ilisi_df, scib_kbet, sil_df, pcr, graph_conn, bras)``
         """
         ilisi_df = self.compute_lisi_score(int_df, batches_df, k)
 
@@ -337,10 +371,22 @@ class IntegrationEvaluator:
             embed=embed, return_all=True,
         )
 
+        bras = bras_per_cell_type(
+            X=adata.obsm[embed],
+            labels=adata.obs[group_key].values,
+            batch=adata.obs[batch_key].values,
+            index=adata.obs_names,
+        )
+
         pcr = scib.me.pcr(adata, covariate=batch_key, embed=embed)
+        overall_orig_kbet = (
+            self._overall_orig_kbet(adata, batch_key=batch_key, embed=embed)
+            if is_orig_kbet else None
+        )
         graph_conn = graph_connectivity_per_celltype(adata, label_key=group_key)
 
-        return ilisi_df, scib_kbet, sil_df, pcr, graph_conn
+        return ilisi_df, scib_kbet, sil_df, pcr, overall_orig_kbet, graph_conn, bras
+
 
     def compute_lisi_score(self, int_df, batches_df, k) -> pd.DataFrame:
         """
@@ -398,15 +444,19 @@ class IntegrationEvaluator:
         orig_kbet_k = {}
 
         for celltype in adata.obs[group_key].unique():
+            print(celltype)
             mask = adata.obs[group_key] == celltype
             batches_celltype = np.array(adata.obs.loc[mask, batch_key])
             pca_coords_celltype = adata.obsm[embed][mask]
+
+            ct_dir = f"{sc_order}/{celltype}"
+            os.makedirs(ct_dir, exist_ok=True)
 
             score, k_kbet = self._orig_kbet_celltype(
                 mtrx=pca_coords_celltype,
                 batch=batches_celltype,
                 celltype=celltype,
-                sc_order=sc_order,
+                sc_order=ct_dir,
             )
             orig_kbet[celltype] = score
             orig_kbet_k[celltype] = k_kbet
@@ -456,16 +506,19 @@ class IntegrationEvaluator:
         if dist_type == "global":
             for b in batches.unique():
                 for cell_id in celltypes_neighbors_df.index:
-                    cell_type = celltypes_df.iloc[cell_id]["Group"]
-                    dist[b][cell_id] = adata[
+                    cell_type = celltypes_df.loc[cell_id, "Group"]
+                    dist.at[cell_id, b] = adata[
                         (adata.obs.Batch == b) & (adata.obs.Group == cell_type)
                     ].shape[0]
             return dist
 
         for b in batches.unique():
             for cell_id in celltypes_neighbors_df.index:
-                cell_type = celltypes_df.iloc[cell_id]["Group"]
+                cell_type = celltypes_df.loc[cell_id, "Group"]
                 k_adjusted = min(k, celltype_counts[cell_type])
+
+                # save which k is actually used for this celltype
+                self.celltype_k[cell_type] = k_adjusted
 
                 neigh_celltypes = np.array(celltypes_neighbors_df.loc[cell_id].iloc[:k_adjusted])
                 neigh_batch_labels = np.array(batches_neighbors_df.loc[cell_id].iloc[:k_adjusted])
@@ -473,9 +526,9 @@ class IntegrationEvaluator:
 
                 if dist_type == "weighted":
                     neigh_weights = weights_df.loc[cell_id].values[:k_adjusted]
-                    dist[b][cell_id] = neigh_weights[same_type_batch_mask].sum()
+                    dist.at[cell_id, b] = neigh_weights[same_type_batch_mask].sum()
                 elif dist_type == "count":
-                    dist[b][cell_id] = same_type_batch_mask.sum()
+                    dist.at[cell_id, b] = same_type_batch_mask.sum()
 
         return dist
 
@@ -494,11 +547,37 @@ class IntegrationEvaluator:
         distance ratio score. Higher is better (1 = perfect integration).
         """
         js_score = 1 - df[js_dist_key]
-        ratio_score = np.exp(-np.abs(1 - df[ratio_key]) / sensitivity)
+
+        effective_ratio = df[ratio_key].clip(upper=1)
+        ratio_score = np.exp(-np.abs(1 - effective_ratio) / sensitivity)
+
         df["js_part"] = js_score
         df["ratio_part"] = ratio_score
+        # df["comb_score"] = js_score * ratio_score
         df["sBEE"] = 2 * js_score * ratio_score / (js_score + ratio_score)
         return df
+
+    def filter_cells_with_invalid_neighbors(self):
+        """
+        Narrows ``self.valid_cells`` to cells that have at least one invalid
+        cell (a cell absent from ``self.valid_cells``) among their k nearest
+        neighbors.  Cells whose entire neighborhood consists of other valid
+        cells are dropped.
+        """
+        invalid_set = set(self.adata.obs_names) - set(self.valid_cells)
+        obs_names = self.adata.obs_names
+        # position lookup: obs_name -> integer row index in dknn_df
+        obs_pos = {name: i for i, name in enumerate(obs_names)}
+
+        keep = [
+            cell for cell in self.valid_cells
+            if any(
+                obs_names[nb_pos] in invalid_set
+                for nb_pos in self.dknn_df.iloc[obs_pos[cell]].values
+            )
+        ]
+        self.valid_cells = pd.Index(keep)
+        return self
 
     # ------------------------------------------------------------------
     # Save helpers
@@ -508,8 +587,21 @@ class IntegrationEvaluator:
         self, scores, valid_cells, kbet_df, path: str, tag: str = "count"
     ):
         """Save mean scores grouped by cell type to CSV."""
+        valid_only_cols = {"JS Dist", "intra_median", "inter_median", "intra_inter_ratio", "js_part", "ratio_part", "sBEE"}
+
         scores_filtered = scores.loc[valid_cells]
-        avg_df = scores_filtered.groupby("Cell type", observed=False).mean(numeric_only=True)
+        numeric_cols = scores.select_dtypes(include="number").columns
+
+        filtered_cols = [c for c in numeric_cols if c in valid_only_cols]
+        all_cols = [c for c in numeric_cols if c not in valid_only_cols]
+
+        parts = []
+        if filtered_cols:
+            parts.append(scores_filtered.groupby("Cell type", observed=False)[filtered_cols].mean())
+        if all_cols:
+            parts.append(scores.groupby("Cell type", observed=False)[all_cols].mean())
+
+        avg_df = pd.concat(parts, axis=1)[numeric_cols]
         avg_df = pd.concat([avg_df, kbet_df], axis=1)
         avg_df.to_csv(f"{path}/scores_per_celltype_{tag}.csv", index=True)
 
@@ -517,17 +609,36 @@ class IntegrationEvaluator:
         self, scores, valid_cells, kbet_df, path: str, tag: str = "micro_macro"
     ):
         """Save micro and macro averaged scores grouped by cell type to CSV."""
-        scores_filtered = scores.loc[valid_cells]
-        numeric_cols = scores_filtered.select_dtypes(include="number").columns
+        valid_only_cols = {"JS Dist", "intra_median", "inter_median", "intra_inter_ratio", "js_part", "ratio_part", "sBEE"}
 
-        macro_df = (
-            scores_filtered
-            .groupby(["Cell type", "Batch"], observed=False)[numeric_cols].mean()
-            .groupby("Cell type", observed=False).mean()
-        )
+        scores_filtered = scores.loc[valid_cells]
+        numeric_cols = scores.select_dtypes(include="number").columns
+
+        filtered_cols = [c for c in numeric_cols if c in valid_only_cols]
+        all_cols = [c for c in numeric_cols if c not in valid_only_cols]
+
+        macro_parts, micro_parts = [], []
+
+        if filtered_cols:
+            macro_parts.append(
+                scores_filtered
+                .groupby(["Cell type", "Batch"], observed=False)[filtered_cols].mean()
+                .groupby("Cell type", observed=False).mean()
+            )
+            micro_parts.append(scores_filtered.groupby("Cell type", observed=False)[filtered_cols].mean())
+
+        if all_cols:
+            macro_parts.append(
+                scores
+                .groupby(["Cell type", "Batch"], observed=False)[all_cols].mean()
+                .groupby("Cell type", observed=False).mean()
+            )
+            micro_parts.append(scores.groupby("Cell type", observed=False)[all_cols].mean())
+
+        macro_df = pd.concat(macro_parts, axis=1)[numeric_cols]
         macro_df.columns = [f"{c}_macro" for c in macro_df.columns]
 
-        micro_df = scores_filtered.groupby("Cell type", observed=False)[numeric_cols].mean()
+        micro_df = pd.concat(micro_parts, axis=1)[numeric_cols]
         micro_df.columns = [f"{c}_micro" for c in micro_df.columns]
 
         avg_df = pd.concat([macro_df, micro_df, kbet_df], axis=1)
@@ -539,8 +650,21 @@ class IntegrationEvaluator:
         self, scores, valid_cells, kbet_df, path: str, tag: str = "count"
     ):
         """Save mean scores grouped by batch to CSV."""
+        valid_only_cols = {"JS Dist", "intra_median", "inter_median", "intra_inter_ratio", "js_part", "ratio_part", "sBEE"}
+
         scores_filtered = scores.loc[valid_cells]
-        avg_df = scores_filtered.groupby("Batch", observed=False).mean(numeric_only=True)
+        numeric_cols = scores.select_dtypes(include="number").columns
+
+        filtered_cols = [c for c in numeric_cols if c in valid_only_cols]
+        all_cols = [c for c in numeric_cols if c not in valid_only_cols]
+
+        parts = []
+        if filtered_cols:
+            parts.append(scores_filtered.groupby("Batch", observed=False)[filtered_cols].mean())
+        if all_cols:
+            parts.append(scores.groupby("Batch", observed=False)[all_cols].mean())
+
+        avg_df = pd.concat(parts, axis=1)[numeric_cols]
         avg_df.to_csv(f"{path}/scores_per_batch_{tag}.csv", index=True)
 
     # ------------------------------------------------------------------
@@ -639,3 +763,38 @@ class IntegrationEvaluator:
 
         anndata2ri.deactivate()
         return score, k
+    
+    def _overall_orig_kbet(self, adata, batch_key, embed):
+        """
+        Compute overall original kBET score using the R kBET package.
+
+        Parameters
+        ----------
+        adata : AnnData
+        batch_key : str
+        embed : str
+
+        Returns
+        -------
+        float
+            Overall kBET rejection rate.
+        """
+        ro.r("library(kBET)")
+        anndata2ri.activate()
+
+        mtrx = adata.obsm[embed]
+        batch = adata.obs[batch_key].values
+
+        ro.globalenv["data_mtrx"] = mtrx
+        ro.globalenv["batch"] = batch
+        
+        ro.r(
+            "batch.estimate <- kBET("
+            "  data_mtrx, batch, do.pca=FALSE, verbose=TRUE, plot=FALSE"
+            ")"
+        )
+
+        score = ro.r("batch.estimate$summary$kBET.observed")[0]
+
+        anndata2ri.deactivate()
+        return score
