@@ -1,3 +1,4 @@
+# Adapted from scIB (https://github.com/theislab/scib), MIT License. Modified to report graph connectivity per cell type. See THIRD_PARTY_NOTICES.md.
 import numpy as np
 import pandas as pd
 from scipy.sparse.csgraph import connected_components
