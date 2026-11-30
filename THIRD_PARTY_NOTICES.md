@@ -12,6 +12,15 @@ original licenses.
 - `graph_connectivity_per_celltype.py` was modified to report graph
   connectivity per cell type.
 
+## scib-metrics
+
+- File: `bras_per_cell_type.py`
+- Source: https://github.com/YosefLab/scib-metrics
+- License: BSD 3-Clause. The full text is in `licenses/scib-metrics_LICENSE.txt`.
+- This file was adapted from the BRAS implementation in scib-metrics to
+  return a score for each cell. It also calls
+  `scib_metrics.utils.silhouette_samples`.
+
 ## kBET
 
 - File: `orig_kbet_rejection_with_neighbors.R`

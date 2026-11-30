@@ -102,4 +102,4 @@ If you use sBEE in your work, please cite:
 
 ## License
 
-sBEE is released under the MIT License. See [LICENSE](LICENSE). Some files are adapted from scIB (MIT License) and kBET (Apache License 2.0). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+sBEE is released under the MIT License. See [LICENSE](LICENSE). Some files are adapted from scIB (MIT License), scib-metrics (BSD 3-Clause License) and kBET (Apache License 2.0). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
