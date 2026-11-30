@@ -1,3 +1,5 @@
+# Adapted from kBET (https://github.com/theislab/kBET), Apache License 2.0. Modified to save the rejection status of each cell with its neighbors. See THIRD_PARTY_NOTICES.md.
+
 # save rejection status of (original) kBET with neighbors
 
 #truncated normal distribution distribution function
