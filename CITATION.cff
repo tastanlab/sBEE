@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "sBEE: single-cell Batch Effect Evaluator"
+abstract: >-
+  sBEE is a metric for evaluating batch mixing in integrated single-cell
+  data. It scores each cell within its cell type by combining local
+  neighborhood composition and cross-batch distances. The repository also
+  contains the code used to compute the existing batch-mixing metrics
+  compared in the accompanying manuscript.
+version: 1.0.0
+license: MIT
+repository-code: "https://github.com/tastanlab/sBEE"
+keywords:
+  - single-cell RNA sequencing
+  - batch effect correction
+  - batch integration
+  - benchmarking
+  - evaluation metric
+authors:
+  - given-names: Mekan
+    family-names: Myradov
+    affiliation: "Faculty of Engineering and Natural Sciences, Sabanci University"
+    orcid: "https://orcid.org/0000-0002-9453-8367"
+  - given-names: Aissa
+    family-names: Houdjedj
+    affiliation: "Department of Computer Engineering, Akdeniz University; Department of Computer Engineering, Antalya Bilim University"
+    orcid: "https://orcid.org/0000-0002-8400-0854"
+  - given-names: Oznur
+    family-names: Tastan
+    affiliation: "Faculty of Engineering and Natural Sciences, Sabanci University"
+    orcid: "https://orcid.org/0000-0001-7058-5372"
+  - given-names: Hilal
+    family-names: Kazan
+    affiliation: "Department of Computer Engineering, Antalya Bilim University"
+    orcid: "https://orcid.org/0000-0003-2461-4579"
