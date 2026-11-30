@@ -1,3 +1,4 @@
+# Copied from scIB (https://github.com/theislab/scib), MIT License. See THIRD_PARTY_NOTICES.md.
 import numpy as np
 import pandas as pd
 from sklearn.metrics import silhouette_samples
